@@ -26,11 +26,15 @@
 
 #include "atom.h"
 #include "comm.h"
+#include "domain.h"
 #include "error.h"
+#include "fix.h"
 #include "force.h"
 #include "info.h"
 #include "memory.h"
+#include "modify.h"
 #include "neigh_list.h"
+#include "utils.h"
 
 #include <cmath>
 #include <cstring>
@@ -38,6 +42,21 @@
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
+
+PairSpinDmi::PairSpinDmi(LAMMPS *lmp) : PairSpin(lmp)
+{
+  r0 = nullptr;
+  nmax_r0 = 0;
+  r0_valid = 0;
+
+  L0x = L0y = L0z = 0.0;
+  have_L0 = 0;
+
+  use_r0 = 0;
+  mech_flag = 1;
+
+  comm_forward = 3;
+}
 
 PairSpinDmi::~PairSpinDmi()
 {
@@ -54,6 +73,8 @@ PairSpinDmi::~PairSpinDmi()
     memory->destroy(cutsq);
     memory->destroy(emag);
   }
+
+  if (r0) memory->destroy(r0);
 }
 
 /* ----------------------------------------------------------------------
@@ -62,9 +83,32 @@ PairSpinDmi::~PairSpinDmi()
 
 void PairSpinDmi::settings(int narg, char **arg)
 {
-  PairSpin::settings(narg,arg);
+  if (narg < 1) error->all(FLERR,"Incorrect args in pair_style command");
+
+  // keep base spin checks (units) without enforcing narg count
+  PairSpin::settings(1,arg);
 
   cut_spin_dmi_global = utils::numeric(FLERR,arg[0],false,lmp);
+
+  // optional keywords
+  //   r0 yes|no   -> use reference geometry from fix store/r0
+  //   mech yes|no -> enable/disable mechanical forces
+  use_r0 = 0;
+  mech_flag = 1;
+  int iarg = 1;
+  while (iarg < narg) {
+    if (strcmp(arg[iarg],"r0") == 0 || strcmp(arg[iarg],"reference") == 0) {
+      if (iarg + 1 >= narg) error->all(FLERR,"Incorrect args in pair_style command");
+      use_r0 = utils::logical(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
+    } else if (strcmp(arg[iarg],"mech") == 0) {
+      if (iarg + 1 >= narg) error->all(FLERR,"Incorrect args in pair_style command");
+      mech_flag = utils::logical(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
+    } else {
+      error->all(FLERR,"Incorrect args in pair_style command");
+    }
+  }
 
   // reset cutoffs that have been explicitly set
 
@@ -106,7 +150,9 @@ void PairSpinDmi::coeff(int narg, char **arg)
   double dmy = utils::numeric(FLERR,arg[6],false,lmp);
   double dmz = utils::numeric(FLERR,arg[7],false,lmp);
 
-  double inorm = 1.0/(dmx*dmx+dmy*dmy+dmz*dmz);
+  const double dm_norm2 = dmx*dmx + dmy*dmy + dmz*dmz;
+  if (dm_norm2 == 0.0) error->all(FLERR,"Incorrect args in pair_style command");
+  const double inorm = 1.0/std::sqrt(dm_norm2);
   dmx *= inorm;
   dmy *= inorm;
   dmz *= inorm;
@@ -128,6 +174,27 @@ void PairSpinDmi::coeff(int narg, char **arg)
   }
   if (count == 0)
     error->all(FLERR,"Incorrect args in pair_style command");
+}
+
+/* ----------------------------------------------------------------------
+   init specific to this pair style
+------------------------------------------------------------------------- */
+
+void PairSpinDmi::init_style()
+{
+  PairSpin::init_style();
+
+  if (use_r0) {
+    if (!have_L0) {
+      L0x = domain->xprd;
+      L0y = domain->yprd;
+      L0z = domain->zprd;
+      have_L0 = 1;
+    }
+    ensure_r0_storage();
+    r0_valid = 0;
+    sync_r0_local_from_fix();
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -170,6 +237,7 @@ void PairSpinDmi::compute(int eflag, int vflag)
   int i,j,ii,jj,inum,jnum,itype,jtype;
   double evdwl, ecoul;
   double xi[3], eij[3];
+  double r0i[3], r0ij[3];
   double delx,dely,delz;
   double spi[3], spj[3];
   double fi[3], fmi[3];
@@ -200,6 +268,9 @@ void PairSpinDmi::compute(int eflag, int vflag)
     memory->grow(emag,nlocal_max,"pair/spin:emag");
   }
 
+  // refresh reference geometry if requested
+  if (use_r0) sync_r0_local_from_fix();
+
   // dmi computation
   // loop over all atoms
 
@@ -212,6 +283,11 @@ void PairSpinDmi::compute(int eflag, int vflag)
     xi[0] = x[i][0];
     xi[1] = x[i][1];
     xi[2] = x[i][2];
+    if (use_r0) {
+      r0i[0] = r0[i][0];
+      r0i[1] = r0[i][1];
+      r0i[2] = r0[i][2];
+    }
     spi[0] = sp[i][0];
     spi[1] = sp[i][1];
     spi[2] = sp[i][2];
@@ -233,14 +309,41 @@ void PairSpinDmi::compute(int eflag, int vflag)
       fi[0] = fi[1] = fi[2] = 0.0;
       fmi[0] = fmi[1] = fmi[2] = 0.0;
 
-      delx = xi[0] - x[j][0];
-      dely = xi[1] - x[j][1];
-      delz = xi[2] - x[j][2];
-      rsq = delx*delx + dely*dely + delz*delz;
-      inorm = 1.0/sqrt(rsq);
-      eij[0] = -inorm*delx;
-      eij[1] = -inorm*dely;
-      eij[2] = -inorm*delz;
+      if (use_r0) {
+        r0ij[0] = r0[j][0] - r0i[0];
+        r0ij[1] = r0[j][1] - r0i[1];
+        r0ij[2] = r0[j][2] - r0i[2];
+
+        if (domain->nonperiodic == 0) {
+          const double bx = (have_L0 ? L0x : domain->xprd);
+          const double by = (have_L0 ? L0y : domain->yprd);
+          const double bz = (have_L0 ? L0z : domain->zprd);
+
+          if (bx > 0.0) r0ij[0] -= bx * std::nearbyint(r0ij[0] / bx);
+          if (by > 0.0) r0ij[1] -= by * std::nearbyint(r0ij[1] / by);
+          if (bz > 0.0) r0ij[2] -= bz * std::nearbyint(r0ij[2] / bz);
+        }
+
+        delx = -r0ij[0];
+        dely = -r0ij[1];
+        delz = -r0ij[2];
+        rsq = r0ij[0]*r0ij[0] + r0ij[1]*r0ij[1] + r0ij[2]*r0ij[2];
+        if (rsq <= 0.0) continue;
+        inorm = 1.0/sqrt(rsq);
+        eij[0] = r0ij[0] * inorm;
+        eij[1] = r0ij[1] * inorm;
+        eij[2] = r0ij[2] * inorm;
+      } else {
+        delx = xi[0] - x[j][0];
+        dely = xi[1] - x[j][1];
+        delz = xi[2] - x[j][2];
+        rsq = delx*delx + dely*dely + delz*delz;
+        if (rsq <= 0.0) continue;
+        inorm = 1.0/sqrt(rsq);
+        eij[0] = -inorm*delx;
+        eij[1] = -inorm*dely;
+        eij[2] = -inorm*delz;
+      }
 
       local_cut2 = cut_spin_dmi[itype][jtype]*cut_spin_dmi[itype][jtype];
 
@@ -249,7 +352,7 @@ void PairSpinDmi::compute(int eflag, int vflag)
       if (rsq <= local_cut2) {
         compute_dmi(i,j,eij,fmi,spj);
 
-        if (lattice_flag)
+        if (lattice_flag && mech_flag)
           compute_dmi_mech(i,j,rsq,eij,fi,spi,spj);
 
         if (eflag) {
@@ -291,6 +394,7 @@ void PairSpinDmi::compute_single_pair(int ii, double fmi[3])
   double local_cut2;
   double xi[3], eij[3];
   double delx,dely,delz;
+  double r0i[3], r0ij[3];
   double spj[3];
 
   int j,jnum,itype,jtype,ntypes;
@@ -332,6 +436,12 @@ void PairSpinDmi::compute_single_pair(int ii, double fmi[3])
     xi[0] = x[ii][0];
     xi[1] = x[ii][1];
     xi[2] = x[ii][2];
+    if (use_r0) {
+      sync_r0_local_from_fix();
+      r0i[0] = r0[ii][0];
+      r0i[1] = r0[ii][1];
+      r0i[2] = r0[ii][2];
+    }
 
     jlist = firstneigh[ii];
     jnum = numneigh[ii];
@@ -346,14 +456,38 @@ void PairSpinDmi::compute_single_pair(int ii, double fmi[3])
       spj[1] = sp[j][1];
       spj[2] = sp[j][2];
 
-      delx = xi[0] - x[j][0];
-      dely = xi[1] - x[j][1];
-      delz = xi[2] - x[j][2];
-      rsq = delx*delx + dely*dely + delz*delz;
-      inorm = 1.0/sqrt(rsq);
-      eij[0] = -inorm*delx;
-      eij[1] = -inorm*dely;
-      eij[2] = -inorm*delz;
+      if (use_r0) {
+        r0ij[0] = r0[j][0] - r0i[0];
+        r0ij[1] = r0[j][1] - r0i[1];
+        r0ij[2] = r0[j][2] - r0i[2];
+
+        if (domain->nonperiodic == 0) {
+          const double bx = (have_L0 ? L0x : domain->xprd);
+          const double by = (have_L0 ? L0y : domain->yprd);
+          const double bz = (have_L0 ? L0z : domain->zprd);
+
+          if (bx > 0.0) r0ij[0] -= bx * std::nearbyint(r0ij[0] / bx);
+          if (by > 0.0) r0ij[1] -= by * std::nearbyint(r0ij[1] / by);
+          if (bz > 0.0) r0ij[2] -= bz * std::nearbyint(r0ij[2] / bz);
+        }
+
+        rsq = r0ij[0]*r0ij[0] + r0ij[1]*r0ij[1] + r0ij[2]*r0ij[2];
+        if (rsq <= 0.0) continue;
+        inorm = 1.0/sqrt(rsq);
+        eij[0] = r0ij[0] * inorm;
+        eij[1] = r0ij[1] * inorm;
+        eij[2] = r0ij[2] * inorm;
+      } else {
+        delx = xi[0] - x[j][0];
+        dely = xi[1] - x[j][1];
+        delz = xi[2] - x[j][2];
+        rsq = delx*delx + dely*dely + delz*delz;
+        if (rsq <= 0.0) continue;
+        inorm = 1.0/sqrt(rsq);
+        eij[0] = -inorm*delx;
+        eij[1] = -inorm*dely;
+        eij[2] = -inorm*delz;
+      }
 
       local_cut2 = cut_spin_dmi[itype][jtype]*cut_spin_dmi[itype][jtype];
 
@@ -361,6 +495,87 @@ void PairSpinDmi::compute_single_pair(int ii, double fmi[3])
         compute_dmi(ii,j,eij,fmi,spj);
       }
     }
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+/* r0 helpers                                                             */
+/* ---------------------------------------------------------------------- */
+
+void PairSpinDmi::ensure_r0_storage()
+{
+  const int nmax = atom->nmax;
+  if (nmax_r0 < nmax) {
+    nmax_r0 = nmax;
+    memory->grow(r0, nmax_r0, 3, "pair/spin/dmi:r0");
+  }
+}
+
+static Fix *find_store_r0_fix(LAMMPS *lmp)
+{
+  Modify *modify = lmp->modify;
+
+  for (int i = 0; i < modify->nfix; i++) {
+    Fix *f = modify->fix[i];
+    if (!f || !f->style) continue;
+    if (strcmp(f->style, "store/r0") != 0) continue;
+    if (f->peratom_flag == 0) continue;
+    if (f->size_peratom_cols < 3) continue;
+    return f;
+  }
+
+  return nullptr;
+}
+
+void PairSpinDmi::sync_r0_local_from_fix()
+{
+  if (!use_r0) return;
+  ensure_r0_storage();
+
+  Fix *fx = find_store_r0_fix(lmp);
+  if (!fx) {
+    error->all(FLERR,
+               "spin/dmi (r0-geometry): could not find fix store/r0. Add:\n"
+               "  fix R0 all store/r0 once\n"
+               "  run 0\n"
+               "before running.");
+  }
+
+  double **r0fix = fx->array_atom;
+  if (!r0fix) error->all(FLERR, "spin/dmi: store/r0 fix has null array_atom");
+
+  const int nlocal = atom->nlocal;
+  for (int i = 0; i < nlocal; i++) {
+    r0[i][0] = r0fix[i][0];
+    r0[i][1] = r0fix[i][1];
+    r0[i][2] = r0fix[i][2];
+  }
+
+  if (atom->nghost > 0) comm->forward_comm(this);
+  r0_valid = 1;
+}
+
+int PairSpinDmi::pack_forward_comm(int n, int *list, double *buf, int /*pbc_flag*/,
+                                   int * /*pbc*/)
+{
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    int j = list[i];
+    buf[m++] = r0[j][0];
+    buf[m++] = r0[j][1];
+    buf[m++] = r0[j][2];
+  }
+  return m;
+}
+
+void PairSpinDmi::unpack_forward_comm(int n, int first, double *buf)
+{
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    int j = first + i;
+    r0[j][0] = buf[m++];
+    r0[j][1] = buf[m++];
+    r0[j][2] = buf[m++];
   }
 }
 
@@ -411,7 +626,7 @@ void PairSpinDmi::compute_dmi_mech(int i, int j, double rsq, double /*eij*/[3],
 
   cdmx = (dmiy*csz - dmiz*csy);
   cdmy = (dmiz*csx - dmix*csz);
-  cdmz = (dmix*csy - dmiy*csz);
+  cdmz = (dmix*csy - dmiy*csx);
 
   fi[0] += 0.5*irij*cdmx;
   fi[1] += 0.5*irij*cdmy;
@@ -509,6 +724,8 @@ void PairSpinDmi::read_restart(FILE *fp)
       }
     }
   }
+
+  r0_valid = 0;
 }
 
 
@@ -521,6 +738,8 @@ void PairSpinDmi::write_restart_settings(FILE *fp)
   fwrite(&cut_spin_dmi_global,sizeof(double),1,fp);
   fwrite(&offset_flag,sizeof(int),1,fp);
   fwrite(&mix_flag,sizeof(int),1,fp);
+  fwrite(&use_r0,sizeof(int),1,fp);
+  fwrite(&mech_flag,sizeof(int),1,fp);
 }
 
 /* ----------------------------------------------------------------------
@@ -533,8 +752,12 @@ void PairSpinDmi::read_restart_settings(FILE *fp)
     utils::sfread(FLERR,&cut_spin_dmi_global,sizeof(double),1,fp,nullptr,error);
     utils::sfread(FLERR,&offset_flag,sizeof(int),1,fp,nullptr,error);
     utils::sfread(FLERR,&mix_flag,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&use_r0,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&mech_flag,sizeof(int),1,fp,nullptr,error);
   }
   MPI_Bcast(&cut_spin_dmi_global,1,MPI_DOUBLE,0,world);
   MPI_Bcast(&offset_flag,1,MPI_INT,0,world);
   MPI_Bcast(&mix_flag,1,MPI_INT,0,world);
+  MPI_Bcast(&use_r0,1,MPI_INT,0,world);
+  MPI_Bcast(&mech_flag,1,MPI_INT,0,world);
 }

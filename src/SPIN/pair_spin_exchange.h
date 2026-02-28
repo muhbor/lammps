@@ -30,11 +30,15 @@ class PairSpinExchange : public PairSpin {
   ~PairSpinExchange() override;
   void settings(int, char **) override;
   void coeff(int, char **) override;
+  void init_style() override;
   double init_one(int, int) override;
   void *extract(const char *, int &) override;
 
   void compute(int, int) override;
   void compute_single_pair(int, double *) override;
+
+  int pack_forward_comm(int n, int *list, double *buf, int pbc_flag, int *pbc) override;
+  void unpack_forward_comm(int n, int first, double *buf) override;
 
   void compute_exchange(int, int, double, double *, double *);
   void compute_exchange_mech(int, int, double, double *, double *, double *, double *);
@@ -46,6 +50,7 @@ class PairSpinExchange : public PairSpin {
   void read_restart_settings(FILE *) override;
 
   double cut_spin_exchange_global;    // global exchange cutoff distance
+  double cut_spin_exchange_max;       // [ADDED] maximum cutoff actually in use
 
  protected:
   int e_offset;                  // apply energy offset
@@ -54,7 +59,25 @@ class PairSpinExchange : public PairSpin {
   double **J2, **J3;             // J1 in eV, J2 adim, J3 in Ang
   double **cut_spin_exchange;    // cutoff distance exchange
 
-  void allocate() override;
+   // Optional controls:
+   // - mech_flag gates whether mechanical forces are computed (when lattice_flag is on).
+   // - use_r0 switches exchange distance from x-geometry to reference r0-geometry.
+   int mech_flag;
+   int use_r0;
+
+   // r0 reference geometry (from fix store/r0)
+   double **r0;
+   int nmax_r0;
+   int r0_valid;
+   double L0x, L0y, L0z;
+   int have_L0;
+
+   void allocate() override;
+
+   void update_cut_max();         // [ADDED] recompute cut_spin_exchange_max
+
+   void ensure_r0_storage();
+   void sync_r0_local_from_fix();
 };
 
 }    // namespace LAMMPS_NS

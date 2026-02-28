@@ -6,7 +6,7 @@
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
-   certain rights in this software.  This software is distributed under
+   certain rights in this software. This software is distributed under
    the GNU General Public License.
 
    See the README file in the top-level LAMMPS directory.
@@ -36,7 +36,8 @@
 #include "pair.h"
 #include "update.h"
 
-#include <cstring>
+#include <cstring>   // std::memset
+#include <cstddef>   // size_t
 
 using namespace LAMMPS_NS;
 using namespace MathConst;
@@ -45,11 +46,15 @@ using namespace MathConst;
 
 PairSpin::PairSpin(LAMMPS *lmp) : Pair(lmp), emag(nullptr)
 {
+  // NOTE: this is the correct constant name in LAMMPS (NOT MY_2_PI)
   hbar = force->hplanck/MY_2PI;
+
   single_enable = 0;
   respa_enable = 0;
   no_virial_fdotr_compute = 1;
   lattice_flag = 0;
+
+  nlocal_max = 0;
 }
 
 /* ----------------------------------------------------------------------
@@ -62,7 +67,6 @@ void PairSpin::settings(int narg, char **/*arg*/)
     error->all(FLERR,"Incorrect number of args in pair_style pair/spin command");
 
   // pair spin/* need the metal unit style
-
   if (strcmp(update->unit_style,"metal") != 0)
     error->all(FLERR,"Spin pair styles require metal units");
 }
@@ -77,22 +81,18 @@ void PairSpin::init_style()
     error->all(FLERR,"Pair spin requires atom/spin style");
 
   // checking if nve/spin or neb/spin is a listed fix
-
   if ((comm->me == 0) && ((modify->get_fix_by_style("^nve/spin").size()
                            + modify->get_fix_by_style("^neb/spin").size()) == 0))
     error->warning(FLERR,"Using spin pair style without nve/spin or neb/spin");
 
   // check if newton pair is on
-
   if ((force->newton_pair == 0) && (comm->me == 0))
     error->all(FLERR,"Pair style spin requires newton pair on");
 
   // need a full neighbor list
-
   neighbor->add_request(this, NeighConst::REQ_FULL);
 
   // get the lattice_flag from nve/spin
-
   auto fixes = modify->get_fix_by_style("^nve/spin");
   if (fixes.size() == 1)
     lattice_flag = (dynamic_cast<FixNVESpin *>(fixes.front()))->lattice_flag;
@@ -100,7 +100,33 @@ void PairSpin::init_style()
     error->warning(FLERR,"Using multiple instances of fix nve/spin or neb/spin");
 
   // init. size of energy stacking lists
+  //
+  // IMPORTANT: allocate for atom->nmax (allocated array size) rather than
+  // just atom->nlocal. This ensures ghost slots and future growth are valid.
+  // Also zero-initialize the array so we never read uninitialized values.
 
-  nlocal_max = atom->nlocal;
-  memory->grow(emag,nlocal_max,"pair/spin:emag");
+  nlocal_max = atom->nmax;
+  memory->grow(emag, nlocal_max, "pair/spin:emag");
+
+  if (emag) {
+    std::memset(emag, 0, (size_t)nlocal_max * sizeof(double));
+  }
+}
+
+/* ----------------------------------------------------------------------
+   grow per-atom arrays as needed (LAMMPS calls this when atom->nmax grows)
+------------------------------------------------------------------------- */
+
+void PairSpin::grow_arrays(int nmax)
+{
+  if (nmax <= nlocal_max) return;
+
+  memory->grow(emag, nmax, "pair/spin:emag");
+
+  // zero the newly added part to avoid garbage if any code ever reads it
+  if (emag) {
+    std::memset(emag + nlocal_max, 0, (size_t)(nmax - nlocal_max) * sizeof(double));
+  }
+
+  nlocal_max = nmax;
 }

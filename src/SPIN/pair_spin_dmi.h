@@ -26,10 +26,11 @@ namespace LAMMPS_NS {
 
 class PairSpinDmi : public PairSpin {
  public:
-  PairSpinDmi(LAMMPS *lmp) : PairSpin(lmp) {}
+  PairSpinDmi(LAMMPS *lmp);
   ~PairSpinDmi() override;
   void settings(int, char **) override;
   void coeff(int, char **) override;
+  void init_style() override;
   double init_one(int, int) override;
   void *extract(const char *, int &) override;
 
@@ -38,6 +39,9 @@ class PairSpinDmi : public PairSpin {
 
   void compute_dmi(int, int, double *, double *, double *);
   void compute_dmi_mech(int, int, double, double *, double *, double *, double *);
+
+  int pack_forward_comm(int n, int *list, double *buf, int pbc_flag, int *pbc) override;
+  void unpack_forward_comm(int n, int first, double *buf) override;
 
   void write_restart(FILE *) override;
   void read_restart(FILE *) override;
@@ -51,8 +55,17 @@ class PairSpinDmi : public PairSpin {
   double **v_dmx, **v_dmy, **v_dmz;                // dmi direction
   double **vmech_dmx, **vmech_dmy, **vmech_dmz;    // dmi mech direction
   double **cut_spin_dmi;                           // cutoff distance dmi
+  double **r0;                                     // reference positions (optional)
+  int nmax_r0;
+  int r0_valid;
+  double L0x, L0y, L0z;
+  int have_L0;
+  int use_r0;                                      // use reference geometry
+  int mech_flag;                                   // enable mechanical forces
 
   void allocate() override;
+  void ensure_r0_storage();
+  void sync_r0_local_from_fix();
 };
 
 }    // namespace LAMMPS_NS

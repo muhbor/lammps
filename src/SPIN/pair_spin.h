@@ -33,9 +33,14 @@ class PairSpin : public Pair {
   void compute(int, int) override {}
   virtual void compute_single_pair(int, double *) {}
 
+  // NOTE:
+  // Some LAMMPS versions do not have a virtual Pair::grow_arrays(int),
+  // so this cannot be marked override in those versions.
+  void grow_arrays(int);
+
   // storing magnetic energies
 
-  int nlocal_max;    // max nlocal (for list size)
+  int nlocal_max;    // allocated length of emag (typically tracks atom->nmax)
   double *emag;      // energy list
 
  protected:

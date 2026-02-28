@@ -1,14 +1,6 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
    https://www.lammps.org/, Sandia National Laboratories
-   LAMMPS development team: developers@lammps.org
-
-   Copyright (2003) Sandia Corporation.  Under the terms of Contract
-   DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
-   certain rights in this software.  This software is distributed under
-   the GNU General Public License.
-
-   See the README file in the top-level LAMMPS directory.
 ------------------------------------------------------------------------- */
 
 #ifdef PAIR_CLASS
@@ -31,16 +23,23 @@ class PairSpinDipoleCut : public PairSpin {
 
   PairSpinDipoleCut(LAMMPS *);
   ~PairSpinDipoleCut() override;
+
   void settings(int, char **) override;
   void coeff(int, char **) override;
   double init_one(int, int) override;
   void *extract(const char *, int &) override;
+
+  void init_style() override;
 
   void compute(int, int) override;
   void compute_single_pair(int, double *) override;
 
   void compute_dipolar(int, int, double *, double *, double *, double *, double);
   void compute_dipolar_mech(int, int, double *, double *, double *, double *, double);
+
+  // forward_comm for r0 (ghosts)
+  int pack_forward_comm(int, int *, double *, int, int *) override;
+  void unpack_forward_comm(int, int, double *) override;
 
   void write_restart(FILE *) override;
   void read_restart(FILE *) override;
@@ -60,6 +59,19 @@ class PairSpinDipoleCut : public PairSpin {
 
   double g_ewald;
   int ewald_order;
+
+  // --- r0 reference geometry support (store/r0) ---
+  double **r0;
+  int nmax_r0;
+  int r0_valid;
+
+  double L0x, L0y, L0z;
+  int have_L0;
+  int use_r0;    // use reference geometry (r0) for dipolar interactions
+  int mech_flag; // enable mechanical forces
+
+  void ensure_r0_storage();
+  void sync_r0_local_from_fix();
 
   void allocate() override;
 };
